@@ -41,7 +41,7 @@ type BdzlOption struct {
 	Headers        map[string]string `proxy:"headers,omitempty"`
 }
 
-// StreamConn implements C.ProxyAdapter
+// StreamConnContext implements C.ProxyAdapter
 func (h *Bdzl) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 	if h.tlsConfig != nil {
 		cc := tls.Client(c, h.tlsConfig)
@@ -52,10 +52,13 @@ func (h *Bdzl) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Me
 		}
 	}
 
-	if err := h.shakeHandContext(ctx, c, metadata); err != nil {
+	// The proxy may send the target's first bytes right behind its response.
+	// They can end up in br, so the returned conn reads them first.
+	br := bufio.NewReader(c)
+	if err := h.shakeHandContext(ctx, c, br, metadata); err != nil {
 		return nil, err
 	}
-	return c, nil
+	return N.WarpConnWithBioReader(c, br), nil
 }
 
 // DialContext implements C.ProxyAdapter
@@ -77,7 +80,14 @@ func (h *Bdzl) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn,
 	return NewConn(c, h), nil
 }
 
-func (h *Bdzl) shakeHandContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (err error) {
+// ProxyInfo implements C.ProxyAdapter
+func (h *Bdzl) ProxyInfo() C.ProxyInfo {
+	info := h.Base.ProxyInfo()
+	info.DialerProxy = h.option.DialerProxy
+	return info
+}
+
+func (h *Bdzl) shakeHandContext(ctx context.Context, c net.Conn, br *bufio.Reader, metadata *C.Metadata) (err error) {
 	if ctx.Done() != nil {
 		done := N.SetupContextForConn(ctx, c)
 		defer done(&err)
@@ -86,7 +96,9 @@ func (h *Bdzl) shakeHandContext(ctx context.Context, c net.Conn, metadata *C.Met
 	addr := metadata.RemoteAddress()
 	HeaderString := "CONNECT " + addr + "HTTP/1.1\r\n"
 	tempHeaders := map[string]string{
-		"Host": addr,
+		"Host":             addr,
+		"User-Agent":       "Go-http-client/1.1",
+		"Proxy-Connection": "Keep-Alive",
 	}
 
 	for key, value := range h.option.Headers {
@@ -110,7 +122,7 @@ func (h *Bdzl) shakeHandContext(ctx context.Context, c net.Conn, metadata *C.Met
 		return err
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	resp, err := http.ReadResponse(br, nil)
 
 	if err != nil {
 		return err
@@ -133,13 +145,6 @@ func (h *Bdzl) shakeHandContext(ctx context.Context, c net.Conn, metadata *C.Met
 	}
 
 	return fmt.Errorf("can not connect remote err code: %d", resp.StatusCode)
-}
-
-// ProxyInfo implements C.ProxyAdapter
-func (h *Bdzl) ProxyInfo() C.ProxyInfo {
-	info := h.Base.ProxyInfo()
-	info.DialerProxy = h.option.DialerProxy
-	return info
 }
 
 func NewBdzl(option BdzlOption) (*Bdzl, error) {
